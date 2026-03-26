@@ -1,13 +1,13 @@
 {
   "title": "FlexJobs Jobs Scraper",
-  "description": "Scrapes job listings from FlexJobs by crawling public category and job pages. Simply provide start URLs and set your preferences.",
+  "description": "Collect remote and flexible job listings from FlexJobs public pages.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "startUrls": {
       "title": "Start URLs",
       "type": "array",
-      "description": "List of FlexJobs category or listing URLs to start crawling from. The scraper will automatically find more links.",
+      "description": "Listing URLs to start from.",
       "prefill": [
         "https://www.flexjobs.com/remote-jobs",
         "https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now"
@@ -15,34 +15,31 @@
       "editor": "stringList"
     },
     "results_wanted": {
-      "title": "Maximum Jobs",
+      "title": "Results Wanted",
       "type": "integer",
-      "description": "The maximum number of jobs to collect.",
+      "description": "Maximum number of jobs to collect.",
       "minimum": 1,
       "editor": "number",
-      "default": 100
+      "default": 20,
+      "prefill": 20
     },
     "maxPagesPerList": {
       "title": "Maximum Pages per Category",
       "type": "integer",
-      "description": "Maximum number of pages to visit per category to prevent excessive crawling.",
+      "description": "Maximum number of pages to visit per start URL.",
       "minimum": 1,
       "editor": "number",
-      "default": 25
-    },
-    "maxConcurrency": {
-      "title": "Concurrency",
-      "type": "integer",
-      "description": "Number of simultaneous requests. Lower values (2-3) are more stealthy, higher values (5-10) are faster.",
-      "minimum": 1,
-      "maximum": 20,
-      "default": 2
+      "default": 25,
+      "prefill": 25
     },
     "proxyConfiguration": {
       "title": "Proxy Configuration",
       "type": "object",
-      "description": "Use Apify Proxy to avoid blocking. Residential proxies recommended.",
-      "editor": "proxy"
+      "description": "Proxy settings for improved reliability.",
+      "editor": "proxy",
+      "default": {
+        "useApifyProxy": false
+      }
     }
   },
   "required": [],

@@ -1,1218 +1,1040 @@
-import { Actor } from 'apify';
-import { CheerioCrawler, log, sleep } from 'crawlee';
+import { Actor, log } from 'apify';
+import { gotScraping } from 'got-scraping';
 import * as cheerio from 'cheerio';
 
-/**
- * FlexJobs Scraper - Enhanced Stealth Version
- * 
- * 🎓 STEALTH FEATURES IMPLEMENTED (Oct 2025):
- * ✅ Latest browser versions (Chrome 131)
- * ✅ Complete client hint headers (sec-ch-ua-*)
- * ✅ Version consistency (UA matches all headers)
- * ✅ Random timing patterns with network latency
- * ✅ Human-like delays (reading/browsing simulation)
- * ✅ Network latency simulation (DNS + TCP handshake)
- * ✅ Aggressive session rotation (max 8 uses per session)
- * ✅ Exponential backoff with jitter
- * ✅ Lower concurrency (default: 2 concurrent requests)
- * ✅ Natural request pacing between enqueues
- * ✅ Realistic referer chains tracked across navigation
- * ✅ No bot signatures (no DNT header, proper Sec-Fetch-*)
- * 
- * 🏢 COMPANY NAME EXTRACTION:
- * ✅ Multi-source extraction: JSON-LD, metadata, HTML selectors
- * ✅ Description text parsing (regex patterns)
- * ✅ Page metadata extraction (OpenGraph, Twitter)
- * ✅ Comprehensive fallback strategies
- * 
- * 🛡️ ANTI-BLOCKING:
- * ✅ 403 error detection and recovery
- * ✅ Session retirement on blocking
- * ✅ Exponential backoff (up to 60s)
- * ✅ Increased retry attempts (8 retries)
- * 
- * All existing selectors, pagination, and functionality preserved.
- * Compatible with Apify QA tests.
- */
-
-// ---------- Configuration ----------
-// 🎓 Oct 2025 Latest Browser Versions
-const BROWSER_PROFILES = [
-    {
-        name: 'Chrome 131 Windows',
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        platform: 'Windows',
-        secChUa: '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
-        secChUaPlatform: '"Windows"',
-        secChUaMobile: '?0',
-        secChUaPlatformVersion: '"15.0.0"',
-        secChUaFullVersionList: '"Chromium";v="131.0.6778.86", "Not_A Brand";v="24.0.0.0", "Google Chrome";v="131.0.6778.86"',
-    },
-    {
-        name: 'Chrome 131 macOS',
-        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        platform: 'macOS',
-        secChUa: '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
-        secChUaPlatform: '"macOS"',
-        secChUaMobile: '?0',
-        secChUaPlatformVersion: '"14.6.0"',
-        secChUaFullVersionList: '"Chromium";v="131.0.6778.86", "Not_A Brand";v="24.0.0.0", "Google Chrome";v="131.0.6778.86"',
-    },
-    {
-        name: 'Chrome 130 Windows',
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36',
-        platform: 'Windows',
-        secChUa: '"Chromium";v="130", "Not_A Brand";v="24", "Google Chrome";v="130"',
-        secChUaPlatform: '"Windows"',
-        secChUaMobile: '?0',
-        secChUaPlatformVersion: '"15.0.0"',
-        secChUaFullVersionList: '"Chromium";v="130.0.6723.117", "Not_A Brand";v="24.0.0.0", "Google Chrome";v="130.0.6723.117"',
-    },
-];
-
-function randFrom(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
-function jitter(minMs, maxMs) { return minMs + Math.floor(Math.random() * (maxMs - minMs + 1)); }
-
-// 🎓 Exponential backoff with jitter
-function exponentialBackoff(retryCount) {
-    const baseDelay = 2000;
-    const maxDelay = 60000;
-    const exponential = Math.min(baseDelay * Math.pow(2, retryCount), maxDelay);
-    return exponential + jitter(0, 1000);
-}
-
-// 🎓 Human-like reading time based on content length
-function calculateReadingTime(contentLength) {
-    // Average reading speed: 200-250 words per minute
-    // Assume ~5 chars per word
-    const words = contentLength / 5;
-    const baseDelayMs = Math.min(Math.max((words / 250) * 60 * 1000, 350), 1600);
-    const variance = Math.max(Math.floor(baseDelayMs * 0.25), 120);
-    const min = Math.max(200, baseDelayMs - variance);
-    const max = baseDelayMs + variance;
-    return jitter(Math.floor(min), Math.floor(max));
-}
-
-// ---------- Initialize ----------
 await Actor.init();
-const input = await Actor.getInput() || {};
+
+const input = (await Actor.getInput()) || {};
 const {
-    results_wanted = 100,
-    maxConcurrency = 2, // 🎓 Lower concurrency for stealth
+    startUrls = [
+        'https://www.flexjobs.com/remote-jobs',
+        'https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now',
+    ],
+    results_wanted = 20,
+    maxPagesPerList = 25,
     proxyConfiguration,
-    startUrls = ['https://www.flexjobs.com/publicjobs'],
-    cookies = [],
-    debugMode = false,
 } = input;
 
-const proxyConfig = await Actor.createProxyConfiguration(proxyConfiguration);
-let pushedCount = 0;
-let processedUrls = new Set();
-let refererMap = new Map(); // 🎓 Track referer chains
-const detailQueueLimit = Math.max(results_wanted * 2, results_wanted + 20);
-const MIN_DESCRIPTION_LENGTH = 40;
-const INLINE_SCRIPT_SCAN_LIMIT = 40;
+const proxyConfig = proxyConfiguration
+    ? await Actor.createProxyConfiguration(proxyConfiguration)
+    : undefined;
 
-function normalizeWhitespace(value) {
-    return typeof value === 'string'
-        ? value.replace(/\s+/g, ' ').trim()
-        : '';
+const seenJobKeys = new Set();
+const queued = new Set();
+const queue = [];
+
+let savedCount = 0;
+let duplicateCount = 0;
+let nullCleanedCount = 0;
+let pagesVisited = 0;
+let detailDescriptionFetches = 0;
+let detailDescriptionEnriched = 0;
+let detailFetchBlocked = false;
+let knownBuildId = null;
+
+for (const url of startUrls) {
+    if (typeof url !== 'string' || !url.trim()) continue;
+    const normalized = normalizeQueueUrl(url.trim());
+    if (!normalized) continue;
+    queue.push(normalized);
+    queued.add(normalized);
 }
 
-function safeJsonParse(raw) {
+if (queue.length === 0) {
+    throw new Error('Missing valid input: startUrls must include at least one URL.');
+}
+
+function normalizeWhitespace(value) {
+    return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : '';
+}
+
+function normalizeString(value) {
+    const cleaned = normalizeWhitespace(String(value ?? ''));
+    return cleaned || null;
+}
+
+function normalizeNumber(value) {
+    if (value === null || value === undefined) return null;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+
+    const raw = normalizeWhitespace(String(value));
     if (!raw) return null;
+
+    const cleaned = raw.replace(/[^\d.-]/g, '');
+    if (!cleaned || cleaned === '-' || cleaned === '.' || cleaned === '-.') return null;
+
+    const num = Number(cleaned);
+    return Number.isFinite(num) ? num : null;
+}
+
+function normalizeStringArray(value) {
+    if (!value) return null;
+
+    const items = Array.isArray(value) ? value : [value];
+    const out = [];
+
+    for (const item of items) {
+        let normalized = null;
+        if (typeof item === 'string' || typeof item === 'number') {
+            normalized = normalizeString(item);
+        } else if (item && typeof item === 'object') {
+            normalized = normalizeString(
+                pickFirst(item.name, item.title, item.label, item.slug, item.value),
+            );
+        }
+
+        if (normalized && !out.includes(normalized)) {
+            out.push(normalized);
+        }
+    }
+
+    return out.length ? out : null;
+}
+
+function slugify(value) {
+    return String(value || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .trim();
+}
+
+function toAbsoluteUrl(url, baseUrl) {
+    if (!url || typeof url !== 'string') return null;
     try {
-        return JSON.parse(raw);
-    } catch (error) {
+        return new URL(url, baseUrl).href;
+    } catch {
         return null;
     }
 }
 
-// ---------- Core Extraction Functions ----------
-
-/**
- * CRITICAL FIX #1: FlexJobs uses a specific meta list structure
- * The original code failed because it looked for h5 tags, but FlexJobs might use different tags
- */
-function extractJobMeta($) {
-    const meta = {};
-    
-    // Strategy 1: Look for dl/dt/dd structure (definition list)
-    $('dl').each((_, dl) => {
-        const $dl = $(dl);
-        $dl.find('dt').each((__, dt) => {
-            const $dt = $(dt);
-            const $dd = $dt.next('dd');
-            if (!$dd.length) return;
-            
-            const label = $dt.text().trim().toLowerCase().replace(/[:：]/g, '');
-            const value = $dd.text().trim().replace(/\s+/g, ' ');
-            
-            assignMetaValue(meta, label, value);
-        });
-    });
-    
-    // Strategy 2: Look for ul > li structure with various label patterns
-    $('ul').each((_, ul) => {
-        const $ul = $(ul);
-        const ulText = $ul.text().toLowerCase();
-        
-        // Only process if it looks like job metadata
-        if (!/remote|location|salary|company|job type|career|schedule/i.test(ulText)) {
-            return;
-        }
-        
-        $ul.find('li').each((__, li) => {
-            const $li = $(li);
-            
-            // Method A: Label in h5/h6/strong/b tag, value in p/span/div
-            const $label = $li.find('h5, h6, strong, b, .label, [class*="label"]').first();
-            if ($label.length) {
-                const label = $label.text().trim().toLowerCase().replace(/[:：]/g, '');
-                // Get value from sibling or next element
-                let value = $li.find('p, span:not(:has(strong)):not(:has(b))').first().text().trim();
-                if (!value) {
-                    // Try getting all text and removing label
-                    value = $li.text().replace($label.text(), '').trim();
-                }
-                value = value.replace(/^[:：\s]+/, '').replace(/\s+/g, ' ');
-                assignMetaValue(meta, label, value);
-            } else {
-                // Method B: First line is label, rest is value
-                const text = $li.text().trim();
-                const parts = text.split(/[:：]/);
-                if (parts.length >= 2) {
-                    const label = parts[0].trim().toLowerCase();
-                    const value = parts.slice(1).join(':').trim().replace(/\s+/g, ' ');
-                    assignMetaValue(meta, label, value);
-                }
-            }
-        });
-    });
-    
-    // Strategy 3: Div-based metadata (common in modern sites)
-    $('[class*="meta"], [class*="info"], [class*="details"]').each((_, el) => {
-        const $el = $(el);
-        $el.find('[class*="item"], [class*="field"]').each((__, item) => {
-            const $item = $(item);
-            const labelEl = $item.find('[class*="label"], [class*="key"]').first();
-            const valueEl = $item.find('[class*="value"]').first();
-            
-            if (labelEl.length && valueEl.length) {
-                const label = labelEl.text().trim().toLowerCase().replace(/[:：]/g, '');
-                const value = valueEl.text().trim().replace(/\s+/g, ' ');
-                assignMetaValue(meta, label, value);
-            }
-        });
-    });
-    
-    if (debugMode) {
-        log.info('📋 Extracted metadata:', JSON.stringify(meta, null, 2));
-    }
-    
-    return meta;
-}
-
-function assignMetaValue(meta, label, value) {
-    if (!label || !value) return;
-    
-    if (/remote\s*level|remote\s*type|remote\s*option/i.test(label)) {
-        meta.remote_level = value;
-    } else if (/^location$|^where$/i.test(label)) {
-        meta.location = value;
-    } else if (/salary|compensation|pay|wage/i.test(label)) {
-        meta.salary = value;
-    } else if (/benefit/i.test(label)) {
-        meta.benefits = value;
-    } else if (/job\s*type|employment\s*type|position\s*type/i.test(label)) {
-        meta.job_type = value;
-    } else if (/schedule|hours|time/i.test(label)) {
-        meta.schedule = value;
-    } else if (/career\s*level|experience\s*level|seniority/i.test(label)) {
-        meta.career_level = value;
-    } else if (/posted|date\s*posted|posted\s*on|date\s*published/i.test(label)) {
-        meta.date_posted = value;
-    } else if (/company|employer|organization|hiring/i.test(label)) {
-        meta.company = value;
-    }
-}
-
-/**
- * CRITICAL FIX #2: Better JSON-LD extraction
- * FlexJobs heavily relies on structured data
- */
-function extractJsonLd($) {
-    const jsonLdData = [];
-    
-    $('script[type="application/ld+json"]').each((_, script) => {
-        try {
-            const content = $(script).html();
-            if (!content) return;
-            
-            const parsed = JSON.parse(content);
-            if (Array.isArray(parsed)) {
-                jsonLdData.push(...parsed);
-            } else {
-                jsonLdData.push(parsed);
-            }
-        } catch (e) {
-            if (debugMode) log.debug('JSON-LD parse error:', e.message);
-        }
-    });
-    
-    // Find JobPosting
-    for (const data of jsonLdData) {
-        if (data['@type'] === 'JobPosting') {
-            return data;
-        }
-        if (data['@graph']) {
-            const jobPosting = data['@graph'].find(item => item['@type'] === 'JobPosting');
-            if (jobPosting) return jobPosting;
-        }
-    }
-    
-    return null;
-}
-
-/**
- * Attempts to extract job data embedded in inline JSON payloads (Nuxt/React/etc).
- */
-function extractEmbeddedJobPayload($) {
-    const scripts = $('script[type="application/json"], script:not([src])')
-        .slice(0, INLINE_SCRIPT_SCAN_LIMIT);
-    
-    for (const script of scripts) {
-        let raw = $(script).html();
-        if (!raw) continue;
-        if (raw.length < 80) continue;
-        if (!/job|JobPosting|datePosted|description/i.test(raw)) continue;
-        
-        raw = raw
-            .replace(/^window\.__NUXT__\s*=\s*/, '')
-            .replace(/^window\.__INITIAL_STATE__\s*=\s*/, '')
-            .replace(/^window\.FLEXJOBS\s*=\s*/, '')
-            .replace(/^var\s+\w+\s*=\s*/, '')
-            .trim();
-        
-        const candidate = extractJsonCandidate(raw);
-        const parsed = safeJsonParse(candidate);
-        if (!parsed) continue;
-        
-        const jobNode = findJobDataInObject(parsed);
-        if (jobNode) {
-            return jobNode;
-        }
-    }
-    
-    return null;
-}
-
-function extractJsonCandidate(raw) {
-    if (!raw) return null;
-    if ((raw.startsWith('{') && raw.includes('}')) ||
-        (raw.startsWith('[') && raw.includes(']'))) {
-        return raw.replace(/;$/, '');
-    }
-    const firstBrace = raw.indexOf('{');
-    const lastBrace = raw.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
-        return raw.slice(firstBrace, lastBrace + 1);
-    }
-    const firstBracket = raw.indexOf('[');
-    const lastBracket = raw.lastIndexOf(']');
-    if (firstBracket !== -1 && lastBracket !== -1 && lastBracket > firstBracket) {
-        return raw.slice(firstBracket, lastBracket + 1);
-    }
-    return null;
-}
-
-function findJobDataInObject(node, visited = new Set()) {
-    if (!node) return null;
-    if (typeof node !== 'object') return null;
-    if (visited.has(node)) return null;
-    visited.add(node);
-    
-    const normalized = Array.isArray(node) ? node : [node];
-    for (const item of normalized) {
-        if (!item || typeof item !== 'object') continue;
-        if (
-            item['@type'] === 'JobPosting' ||
-            item.jobPosting ||
-            item.job ||
-            (item.description && item.datePosted)
-        ) {
-            if (item.jobPosting) return item.jobPosting;
-            if (item.job) return item.job;
-            return item;
-        }
-        
-        for (const value of Object.values(item)) {
-            if (typeof value !== 'object') continue;
-            const found = findJobDataInObject(value, visited);
-            if (found) return found;
-        }
-    }
-    
-    return null;
-}
-
-/**
- * CRITICAL FIX #3: Company extraction with multiple fallbacks
- * 🎓 Enhanced to extract from description, API endpoints, and multiple HTML sources
- */
-function extractCompany($, meta, jsonLd, descriptionText) {
-    // Priority order for company extraction
-    const candidates = [];
-    
-    // 1. From metadata
-    if (meta.company) {
-        candidates.push(meta.company);
-    }
-    
-    // 2. From JSON-LD
-    if (jsonLd) {
-        const org = jsonLd.hiringOrganization;
-        if (org) {
-            if (typeof org === 'string') {
-                candidates.push(org);
-            } else if (org.name) {
-                candidates.push(org.name);
-            } else if (org.legalName) {
-                candidates.push(org.legalName);
-            }
-        }
-    }
-    
-    // 3. From CSS selectors - UPDATED FOR FLEXJOBS
-    const selectors = [
-        'a[href*="/company/"]',
-        'a[href*="/companies/"]',
-        'a[href*="/company-profile/"]',
-        '[data-company-name]',
-        '[data-employer]',
-        '[itemprop="hiringOrganization"] [itemprop="name"]',
-        '.company-name',
-        '.job-company',
-        '.employer-name',
-        '[class*="company-name"]',
-        '[class*="employer"]',
-        'h2 a[href*="company"]',
-        'span.company',
-        'div.company',
-    ];
-    
-    for (const selector of selectors) {
-        const $el = $(selector).first();
-        if ($el.length) {
-            const text = $el.text().trim();
-            if (text && text.length > 0 && text.length < 100) {
-                candidates.push(text);
-            }
-            // Also try data attributes
-            const dataCompany = $el.attr('data-company') || $el.attr('data-company-name');
-            if (dataCompany) {
-                candidates.push(dataCompany);
-            }
-        }
-    }
-    
-    // 4. 🎓 NEW: Extract from description using patterns
-    if (descriptionText) {
-        // Pattern: "Company: XYZ" or "Employer: XYZ"
-        const companyPattern = /(?:company|employer|organization|hiring):\s*([A-Z][A-Za-z0-9\s&,.-]{2,60})(?:\n|\.|\||$)/i;
-        const match = descriptionText.match(companyPattern);
-        if (match && match[1]) {
-            candidates.push(match[1].trim());
-        }
-        
-        // Pattern: "About [Company Name]" at start of description
-        const aboutPattern = /^About\s+([A-Z][A-Za-z0-9\s&,.-]{2,60})(?:\n|:)/;
-        const aboutMatch = descriptionText.match(aboutPattern);
-        if (aboutMatch && aboutMatch[1]) {
-            candidates.push(aboutMatch[1].trim());
-        }
-        
-        // Pattern: "[Company Name] is hiring" or "Join [Company Name]"
-        const hiringPattern = /(?:^|\n)([A-Z][A-Za-z0-9\s&,.-]{2,60})\s+(?:is hiring|is seeking|is looking for)/;
-        const joinPattern = /(?:Join|Work at|Work for)\s+([A-Z][A-Za-z0-9\s&,.-]{2,60})(?:\n|\.|\||$)/;
-        const hiringMatch = descriptionText.match(hiringPattern);
-        const joinMatch = descriptionText.match(joinPattern);
-        if (hiringMatch && hiringMatch[1]) {
-            candidates.push(hiringMatch[1].trim());
-        }
-        if (joinMatch && joinMatch[1]) {
-            candidates.push(joinMatch[1].trim());
-        }
-    }
-    
-    // 5. 🎓 NEW: Try to extract from page metadata
-    const ogSiteName = $('meta[property="og:site_name"]').attr('content');
-    const twitterSite = $('meta[name="twitter:site"]').attr('content');
-    if (ogSiteName && ogSiteName.toLowerCase() !== 'flexjobs') {
-        candidates.push(ogSiteName);
-    }
-    if (twitterSite && !twitterSite.startsWith('@')) {
-        candidates.push(twitterSite);
-    }
-    
-    // Clean and return first valid candidate
-    for (const candidate of candidates) {
-        const clean = candidate.replace(/\s+/g, ' ').trim();
-        // Filter out non-company strings
-        if (clean.length < 2 || clean.length > 100) continue;
-        if (/^(flexjobs|apply|view|similar|jobs?|remote|work|hiring|the|a|an|and|or|position|role)$/i.test(clean)) continue;
-        if (clean.toLowerCase().includes('flexjobs') && clean.toLowerCase().replace('flexjobs', '').trim().length === 0) continue;
-        // Filter out dates and numbers only
-        if (/^\d+$/.test(clean) || /^\d{1,2}\/\d{1,2}\/\d{2,4}$/.test(clean)) continue;
-        return clean;
-    }
-    
-    return null;
-}
-
-/**
- * CRITICAL FIX #4: Description extraction with better cleaning
- */
-function extractDescription($, jsonLd, embeddedJobData) {
-    let best = null;
-    const registerDescription = (html, text, source) => {
-        const cleanedText = normalizeWhitespace(text || '');
-        const hasHtml = typeof html === 'string' && html.trim().length > 0;
-        if (cleanedText.length < MIN_DESCRIPTION_LENGTH && !hasHtml) return;
-        if (cleanedText.toLowerCase().includes('similar jobs')) return;
-        best = {
-            html: hasHtml ? html : (cleanedText ? `<p>${cleanedText}</p>` : null),
-            text: cleanedText || null,
-            source,
-        };
-    };
-    
-    if (embeddedJobData) {
-        const embeddedHtml = embeddedJobData.descriptionHtml || embeddedJobData.jobDescriptionHtml;
-        if (embeddedHtml) {
-            const $wrapper = cheerio.load(`<div>${embeddedHtml}</div>`);
-            const $cleaned = cleanDescriptionElement($wrapper('div').first(), $wrapper);
-            registerDescription($cleaned.html(), $cleaned.text(), 'embedded-json-html');
-        }
-        
-        const embeddedText = embeddedJobData.description || embeddedJobData.jobDescription;
-        if (embeddedText && !best) {
-            registerDescription(null, embeddedText, 'embedded-json-text');
-        }
-    }
-    
-    if (!best && jsonLd?.description) {
-        registerDescription(null, jsonLd.description, 'jsonld');
-    }
-
-    const selectors = [
-        '[data-job-description]',
-        '[data-description]',
-        'section[data-test="job-description"]',
-        'section[data-testid*="job-description"]',
-        'div[data-test="job-description"]',
-        'div[data-testid*="job-description"]',
-        '[itemprop="description"]',
-        '.job-description',
-        '.description',
-        '.job-content',
-        '.job-detail-content',
-        '[class*="description"]',
-        '#job-description',
-        '#description',
-        'article .content',
-        'main .content',
-    ];
-
-    for (const selector of selectors) {
-        if (best) break;
-        const $el = $(selector).first();
-        if (!$el.length) continue;
-
-        const $cleaned = cleanDescriptionElement($el.clone(), $);
-        registerDescription($cleaned.html(), $cleaned.text(), selector);
-    }
-
-    if (!best) {
-        const $heading = $('h2, h3').filter((_, el) => {
-            const text = $(el).text().toLowerCase();
-            return /job description|about (the|this) (role|position|job)|overview|responsibilities/i.test(text);
-        }).first();
-
-        if ($heading.length) {
-            const $container = $('<div></div>');
-            let $current = $heading.next();
-
-            while ($current.length && !$current.is('h1, h2, h3')) {
-                $container.append($current.clone());
-                $current = $current.next();
-            }
-
-            const $cleaned = cleanDescriptionElement($container, $);
-            registerDescription($cleaned.html(), $cleaned.text(), 'heading-fallback');
-        }
-    }
-
-    if (!best) {
-        const scriptDescription = extractDescriptionFromInlineScripts($);
-        if (scriptDescription) {
-            registerDescription(scriptDescription.html, scriptDescription.text, 'inline-script');
-        }
-    }
-
-    return best || { html: null, text: null, source: 'not-found' };
-}
-
-function cleanDescriptionElement($el, $) {
-    // Remove unwanted elements
-    $el.find('script, style, nav, header, footer, aside, button, form').remove();
-    $el.find('[class*="similar"], [id*="similar"], [class*="related"]').remove();
-    $el.find('a').replaceWith(function() {
-        return $(this).text();
-    });
-    
-    // Remove empty elements
-    $el.find('*').each((_, el) => {
-        const $elem = $(el);
-        if (!$elem.text().trim() && !$elem.find('br, img').length) {
-            $elem.remove();
-        }
-    });
-    
-    return $el;
-}
-
-function extractDescriptionFromInlineScripts($) {
-    const scripts = $('script:not([src])').slice(0, INLINE_SCRIPT_SCAN_LIMIT);
-    const patterns = [
-        /"descriptionHtml"\s*:\s*"(.+?)"/is,
-        /"jobDescriptionHtml"\s*:\s*"(.+?)"/is,
-        /"jobDescription"\s*:\s*"(.+?)"/is,
-        /"description"\s*:\s*"(.+?)"/is,
-    ];
-
-    for (const script of scripts) {
-        const raw = $(script).html();
-        if (!raw || raw.length < 60) continue;
-        if (!/description/i.test(raw)) continue;
-
-        for (const pattern of patterns) {
-            const match = raw.match(pattern);
-            if (!match) continue;
-
-            const decoded = decodeEmbeddedJsonString(match[1]);
-            if (!decoded) continue;
-
-            const $wrapper = cheerio.load(`<div>${decoded}</div>`);
-            const $container = $wrapper('div').first();
-            const $cleaned = cleanDescriptionElement($container, $wrapper);
-            const html = $cleaned.html();
-            const text = $cleaned.text().replace(/\s+/g, ' ').trim();
-
-            if (text.length > MIN_DESCRIPTION_LENGTH) {
-                return { html, text };
-            }
-        }
-    }
-
-    return null;
-}
-
-function decodeEmbeddedJsonString(value) {
-    if (!value) return null;
-
-    let normalized = value
-        .replace(/\\u003c/gi, '<')
-        .replace(/\\u003e/gi, '>')
-        .replace(/\\u0026/gi, '&')
-        .replace(/\\u0027/gi, "'")
-        .replace(/\\u2019/gi, "'")
-        .replace(/\\\//g, '/');
-
+function normalizeQueueUrl(url) {
+    if (!url || typeof url !== 'string') return null;
     try {
-        const wrapped = `{"v":"${normalized.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"}`;
-        return JSON.parse(wrapped).v;
-    } catch (error) {
-        return normalized
-            .replace(/\\"/g, '"')
-            .replace(/\\n/g, '\n')
-            .replace(/\\r/g, ' ')
-            .replace(/\\t/g, ' ');
+        const parsed = new URL(url);
+        parsed.hash = '';
+        return parsed.href;
+    } catch {
+        return null;
     }
 }
 
-/**
- * CRITICAL FIX #5: Better URL detection for job listings
- */
-function extractJobUrls($, baseUrl) {
-    const urls = new Set();
-    
-    // Multiple patterns for FlexJobs
-    const patterns = [
-        'a[href*="/publicjobs/"]',
-        'a[href*="/remote-jobs/"][href*="-job-"]',
-        'a[href*="/job/"]',
-        'a.job-link',
-        'a[class*="job-title"]',
-        '[data-job-url]',
-    ];
-    
-    for (const pattern of patterns) {
-        $(pattern).each((_, el) => {
-            const href = $(el).attr('href');
-            if (!href) return;
-            
-            try {
-                const absolute = new URL(href, baseUrl).href;
-                // Validate it looks like a job URL
-                if (absolute.includes('flexjobs.com') && 
-                    (absolute.includes('/publicjobs/') || 
-                     absolute.includes('-job-') ||
-                     absolute.includes('/job/'))) {
-                    urls.add(absolute);
-                }
-            } catch (e) {
-                // Invalid URL
-            }
-        });
+function isListingPageUrl(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+        const parsed = new URL(url);
+        if (!/flexjobs\.com$/i.test(parsed.hostname)) return false;
+
+        const path = parsed.pathname.toLowerCase();
+        if (path.includes('/publicjobs/')) return false;
+        if (path === '/remote-jobs') return true;
+        if (path.startsWith('/remote-jobs/')) return true;
+        return false;
+    } catch {
+        return false;
     }
-    
-    return Array.from(urls);
 }
 
-/**
- * CRITICAL FIX #6: Location extraction from JSON-LD
- */
-function extractLocation(meta, jsonLd) {
-    // From metadata
-    if (meta.location) return meta.location;
-    
-    // From JSON-LD
-    if (jsonLd) {
-        const jobLocation = jsonLd.jobLocation;
-        
-        if (Array.isArray(jobLocation)) {
-            const locations = jobLocation.map(loc => {
-                if (typeof loc === 'string') return loc;
-                const addr = loc.address || {};
-                return [addr.addressLocality, addr.addressRegion, addr.addressCountry]
-                    .filter(Boolean).join(', ');
-            }).filter(Boolean);
-            if (locations.length > 0) return locations[0];
-        } else if (typeof jobLocation === 'object') {
-            const addr = jobLocation.address || {};
-            const parts = [addr.addressLocality, addr.addressRegion, addr.addressCountry];
-            const location = parts.filter(Boolean).join(', ');
-            if (location) return location;
-        } else if (typeof jobLocation === 'string') {
-            return jobLocation;
-        }
-        
-        // Check for remote
-        if (jsonLd.jobLocationType && /telecommute/i.test(jsonLd.jobLocationType)) {
-            return 'Remote';
-        }
+function addListingUrl(urlSet, candidate, baseUrl) {
+    const absolute = toAbsoluteUrl(candidate, baseUrl);
+    const normalized = normalizeQueueUrl(absolute);
+    if (!normalized) return;
+    if (!isListingPageUrl(normalized)) return;
+    urlSet.add(normalized);
+}
+
+function safeJsonParse(value) {
+    try {
+        return JSON.parse(value);
+    } catch {
+        return null;
     }
-    
+}
+
+function pickFirst(...values) {
+    for (const value of values) {
+        if (value === null || value === undefined) continue;
+        if (typeof value === 'string' && !normalizeWhitespace(value)) continue;
+        return value;
+    }
     return null;
 }
 
-function extractDatePosted($, meta, jsonLd, embeddedJobData) {
-    const candidates = [];
-    const addCandidate = (value, source) => {
-        if (!value) return;
-        candidates.push({ value, source });
-    };
-    
-    addCandidate(meta.date_posted, 'meta');
-    addCandidate(jsonLd?.datePosted, 'jsonLd');
-    addCandidate(embeddedJobData?.datePosted || embeddedJobData?.postedAt, 'embedded');
-    
-    const attrSelectors = [
-        '[data-date-posted]',
-        '[data-posted-date]',
-        '[data-testid="posted-date"]',
-        'time[datetime]',
-        '.date-posted',
-        '.posted-date',
-        '.job-date',
-        '.posting-date',
-    ];
-    
-    for (const selector of attrSelectors) {
-        const $el = $(selector).first();
-        if (!$el.length) continue;
-        const attr = $el.attr('datetime') || $el.attr('data-date-posted') || $el.attr('data-posted-date');
-        addCandidate(attr || $el.text(), selector);
+function compactObject(value) {
+    if (Array.isArray(value)) {
+        const arr = value
+            .map((item) => compactObject(item))
+            .filter((item) => item !== null && item !== undefined && item !== '');
+        return arr.length ? arr : null;
     }
-    
-    const inlineScriptDate = extractDateFromInlineScripts($);
-    addCandidate(inlineScriptDate, 'inline-script');
-    
+    if (value && typeof value === 'object') {
+        const out = {};
+        for (const [key, nested] of Object.entries(value)) {
+            const cleaned = compactObject(nested);
+            if (cleaned !== null && cleaned !== undefined && cleaned !== '') {
+                out[key] = cleaned;
+            }
+        }
+        return Object.keys(out).length ? out : null;
+    }
+    if (typeof value === 'string') {
+        const cleaned = normalizeWhitespace(value);
+        return cleaned || null;
+    }
+    return value ?? null;
+}
+
+function normalizeDate(value) {
+    if (!value) return null;
+    if (value instanceof Date && !Number.isNaN(value.getTime())) {
+        return value.toISOString();
+    }
+    const asString = normalizeWhitespace(String(value));
+    if (!asString) return null;
+    const date = new Date(asString);
+    return Number.isNaN(date.getTime()) ? asString : date.toISOString();
+}
+
+function isLikelyLockedDescription(value) {
+    const text = normalizeWhitespace(String(value || '')).toLowerCase();
+    if (!text) return true;
+    const lockPatterns = [
+        'unlock this job',
+        'find your next remote job',
+        'only hand-screened',
+        'no ads, scams, or junk',
+        'sign up',
+        'log in',
+        'company details here',
+    ];
+    return lockPatterns.some((pattern) => text.includes(pattern));
+}
+
+function isLikelyTruncatedDescription(value) {
+    const text = normalizeWhitespace(String(value || ''));
+    if (!text) return true;
+    if (text.endsWith('...')) return true;
+    return text.length < 260;
+}
+
+function collectTextFragments(input, bucket = []) {
+    if (!input) return bucket;
+
+    if (typeof input === 'string') {
+        const text = normalizeWhitespace(input);
+        if (text && !isLikelyLockedDescription(text)) {
+            bucket.push(text);
+        }
+        return bucket;
+    }
+
+    if (Array.isArray(input)) {
+        for (const value of input) {
+            collectTextFragments(value, bucket);
+        }
+        return bucket;
+    }
+
+    if (typeof input === 'object') {
+        for (const value of Object.values(input)) {
+            collectTextFragments(value, bucket);
+        }
+    }
+
+    return bucket;
+}
+
+function normalizeDescriptionCandidate(value) {
+    if (!value) return null;
+    const raw = String(value);
+    const text = normalizeWhitespace(cheerio.load(`<div>${raw}</div>`)('body').text());
+    if (!text || isLikelyLockedDescription(text)) return null;
+    return text;
+}
+
+function chooseBetterDescription(current, candidates) {
+    const currentText = normalizeWhitespace(String(current || ''));
+    const currentLength = currentText.length;
+
+    let best = null;
     for (const candidate of candidates) {
-        const normalized = normalizeDateValue(candidate.value);
-        if (normalized) {
-            return normalized;
+        const normalized = normalizeDescriptionCandidate(candidate);
+        if (!normalized) continue;
+        if (!best || normalized.length > best.length) {
+            best = normalized;
         }
     }
-    
+
+    if (!best) return null;
+    if (!currentText) return best;
+    if (best.length > currentLength + 40) return best;
+    if (isLikelyTruncatedDescription(currentText) && best.length > currentLength) return best;
     return null;
 }
 
-function normalizeDateValue(value) {
-    if (!value || typeof value !== 'string') return null;
-    let cleaned = value
-        .replace(/posted\s*(on|date)?[:\-]?\s*/i, '')
-        .replace(/Updated\s*:/i, '')
-        .replace(/\bby\b.*$/i, '')
-        .trim();
-    
-    if (!cleaned) return null;
-    
-    const relativeMatch = cleaned.match(/(\d+)\s+(minute|hour|day|week|month|year)s?\s+ago/i);
-    if (relativeMatch) {
-        const amount = parseInt(relativeMatch[1], 10);
-        const unit = relativeMatch[2].toLowerCase();
-        const now = new Date();
-        const date = new Date(now);
-        switch (unit) {
-            case 'minute':
-            case 'minutes':
-                date.setMinutes(now.getMinutes() - amount);
-                break;
-            case 'hour':
-            case 'hours':
-                date.setHours(now.getHours() - amount);
-                break;
-            case 'day':
-            case 'days':
-                date.setDate(now.getDate() - amount);
-                break;
-            case 'week':
-            case 'weeks':
-                date.setDate(now.getDate() - amount * 7);
-                break;
-            case 'month':
-            case 'months':
-                date.setMonth(now.getMonth() - amount);
-                break;
-            case 'year':
-            case 'years':
-                date.setFullYear(now.getFullYear() - amount);
-                break;
-            default:
-                break;
-        }
-        return date.toISOString();
-    }
-    
-    const isoMatch = cleaned.match(/\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)/);
-    if (isoMatch) {
-        const date = new Date(isoMatch[0]);
-        if (!Number.isNaN(date.getTime())) {
-            return date.toISOString();
-        }
-    }
-    
-    cleaned = cleaned.replace(/(\d{1,2})(st|nd|rd|th)/gi, '$1');
-    const parsed = new Date(cleaned);
-    if (!Number.isNaN(parsed.getTime())) {
-        return parsed.toISOString();
-    }
-    
-    const slashMatch = cleaned.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})/);
-    if (slashMatch) {
-        const [_, month, day, year] = slashMatch;
-        const fullYear = year.length === 2 ? `20${year}` : year;
-        const date = new Date(`${fullYear}-${month.padStart(2, '0')}-${day.padStart(2, '0')}T00:00:00Z`);
-        if (!Number.isNaN(date.getTime())) {
-            return date.toISOString();
-        }
-    }
-    
-    return null;
-}
+function extractDescriptionCandidatesFromDetailPayload(payload) {
+    const pageProps = payload?.props?.pageProps || payload?.pageProps || {};
+    const jobList = pageProps?.jobList && typeof pageProps.jobList === 'object'
+        ? pageProps.jobList
+        : null;
 
-function extractDateFromInlineScripts($) {
-    const scripts = $('script:not([src])').slice(0, INLINE_SCRIPT_SCAN_LIMIT);
-    const patterns = [
-        /"datePosted"\s*:\s*"([^"]+)"/i,
-        /"postedDate"\s*:\s*"([^"]+)"/i,
-        /"postedAt"\s*:\s*"([^"]+)"/i,
+    const directCandidates = [
+        jobList?.description,
+        jobList?.jobDescription,
+        jobList?.fullDescription,
+        jobList?.jobSummary,
+        pageProps?.description,
+        pageProps?.jobDescription,
+        pageProps?.fullDescription,
+        pageProps?.jobSummary,
     ];
-    
-    for (const script of scripts) {
-        const raw = $(script).html();
-        if (!raw || raw.length < 40) continue;
-        if (!/dateposted|posteddate|postedat/i.test(raw)) continue;
-        
-        for (const pattern of patterns) {
-            const match = raw.match(pattern);
-            if (match && match[1]) {
-                return decodeEmbeddedJsonString(match[1]);
-            }
-        }
+
+    const fragments = [];
+    for (const candidate of directCandidates) {
+        collectTextFragments(candidate, fragments);
     }
-    
-    return null;
+
+    return fragments;
 }
 
-function validateJob(job, { debugMode, url }) {
-    const missing = [];
-    if (!job.description_text) missing.push('description_text');
-    if (!job.description_html) missing.push('description_html');
-    if (!job.date_posted) missing.push('date_posted');
-    
-    if (missing.length && debugMode) {
-        Actor.setValue(`missing-fields-${Date.now()}.json`, {
-            url,
-            missing,
-            job,
-        }).catch(() => {});
+function extractDescriptionFromDetailHtml(html) {
+    const $ = cheerio.load(html);
+    const candidates = [];
+
+    const nextData = safeJsonParse($('#__NEXT_DATA__').text());
+    if (nextData) {
+        candidates.push(...extractDescriptionCandidatesFromDetailPayload(nextData));
     }
-    
-    return missing;
-}
 
-/**
- * CRITICAL FIX #7: Better blocking detection
- */
-function detectBlocking($, response, url) {
-    const status = response?.statusCode;
-    
-    // Check status codes
-    if ([403, 429, 503].includes(status)) {
-        throw new Error(`Blocked with status ${status}`);
-    }
-    
-    // Check for captcha/challenge pages
-    const bodyText = $('body').text().toLowerCase();
-    const title = $('title').text().toLowerCase();
-    
-    const blockIndicators = [
-        'access denied',
-        'captcha',
-        'security check',
-        'please verify',
-        'are you a robot',
-        'cloudflare',
-        'just a moment',
-    ];
-    
-    for (const indicator of blockIndicators) {
-        if (bodyText.includes(indicator) || title.includes(indicator)) {
-            throw new Error(`Blocked: Page contains "${indicator}"`);
-        }
-    }
-    
-    return true;
-}
-
-// ---------- Crawler Setup ----------
-const crawler = new CheerioCrawler({
-    proxyConfiguration: proxyConfig,
-    useSessionPool: true,
-    persistCookiesPerSession: true,
-    maxConcurrency, // 🎓 Lower concurrency (default 2)
-    maxRequestRetries: 8, // 🎓 Increased retries
-    requestHandlerTimeoutSecs: 180,
-    
-    // 🎓 Aggressive session configuration
-    sessionPoolOptions: {
-        maxPoolSize: 100,
-        sessionOptions: {
-            maxUsageCount: 8, // 🎓 Rotate sessions more frequently
-            maxErrorScore: 2, // 🎓 More strict error tolerance
-        },
-    },
-    
-    preNavigationHooks: [
-        async ({ request, session }) => {
-            // 🎓 Initialize session userData on first use
-            if (session && !session.userData.browserProfile) {
-                session.userData.requestCount = 0;
-                session.userData.browserProfile = randFrom(BROWSER_PROFILES);
-                session.userData.startTime = Date.now();
+    $('script[type="application/ld+json"]').each((_, el) => {
+        const parsed = safeJsonParse($(el).text());
+        if (!parsed) return;
+        const nodes = Array.isArray(parsed) ? parsed : [parsed];
+        for (const node of nodes) {
+            if (node?.['@type'] === 'JobPosting' && node?.description) {
+                candidates.push(node.description);
             }
-            
-            // ?? Network latency simulation (DNS + TCP handshake)
-            const networkLatency = jitter(30, 120);
-            await sleep(networkLatency);
-
-            // ?? Human-like delays with variance
-            const isDetailPage = request.userData.label === 'DETAIL';
-            const baseDelay = isDetailPage ? jitter(450, 1100) : jitter(300, 800);
-            await sleep(baseDelay);
-            
-            // Get browser profile from session
-            const profile = session?.userData?.browserProfile || randFrom(BROWSER_PROFILES);
-            
-            // 🎓 Realistic referer chain
-            let referer = refererMap.get(request.url) || 'https://www.google.com/';
-            
-            // 🎓 Complete client hint headers + version consistency
-            const headers = {
-                'User-Agent': profile.userAgent,
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Accept-Encoding': 'gzip, deflate, br, zstd',
-                'Referer': referer,
-                'Connection': 'keep-alive',
-                'Upgrade-Insecure-Requests': '1',
-                'Sec-Fetch-Dest': 'document',
-                'Sec-Fetch-Mode': 'navigate',
-                'Sec-Fetch-Site': referer.includes('flexjobs.com') ? 'same-origin' : 'cross-site',
-                'Sec-Fetch-User': '?1',
-                'Cache-Control': 'max-age=0',
-                // 🎓 Client Hints (Chrome 131)
-                'sec-ch-ua': profile.secChUa,
-                'sec-ch-ua-mobile': profile.secChUaMobile,
-                'sec-ch-ua-platform': profile.secChUaPlatform,
-                'sec-ch-ua-platform-version': profile.secChUaPlatformVersion,
-                'sec-ch-ua-full-version-list': profile.secChUaFullVersionList,
-                'sec-ch-ua-arch': '"x86"',
-                'sec-ch-ua-bitness': '"64"',
-                'sec-ch-ua-model': '""',
-                // 🎓 NO DNT header (bots often set this)
-            };
-            
-            // Add cookies if provided
-            if (cookies.length > 0) {
-                headers.Cookie = cookies.map(c => `${c.name}=${c.value}`).join('; ');
-            }
-            
-            request.headers = { ...request.headers, ...headers };
-            
-            // Track session usage
-            if (session) {
-                session.userData.requestCount = (session.userData.requestCount || 0) + 1;
-            }
-            
-            log.info(`🌐 ${request.userData.label || 'REQUEST'} [${profile.name}]: ${request.url}`);
-        },
-    ],
-    
-    async requestHandler({ request, $, response, session, enqueueLinks, crawler }) {
-        // Check for blocking
-        try {
-            detectBlocking($, response, request.loadedUrl);
-        } catch (error) {
-            log.error(`🚫 ${error.message} - URL: ${request.loadedUrl}`);
-            if (session) {
-                session.retire();
-            }
-            throw error;
-        }
-        
-        // 🎓 Simulate human reading time based on page content
-        const pageContentLength = $.html().length;
-        const readingDelay = Math.min(calculateReadingTime(pageContentLength), 2000); // Cap at 2s
-        
-        // === HANDLE LISTING PAGES ===
-        if (request.userData.label === 'LIST') {
-            log.info('📋 Processing listing page...');
-            
-            // 🎓 Simulate browsing time on listing
-            await sleep(jitter(250, 650));
-            
-            // Extract job URLs
-            const jobUrls = extractJobUrls($, request.loadedUrl);
-            log.info(`Found ${jobUrls.length} job URLs`);
-            
-            if (jobUrls.length === 0) {
-                log.warning('⚠️ No job URLs found on listing page');
-                if (debugMode) {
-                    await Actor.setValue(`no-jobs-${Date.now()}.html`, $.html());
-                }
-            }
-            
-            // Enqueue job detail pages with referer tracking
-            let enqueuedCount = 0;
-            for (const url of jobUrls) {
-                if (processedUrls.has(url)) {
-                    continue;
-                }
-
-                if (processedUrls.size >= detailQueueLimit || pushedCount >= results_wanted) {
-                    break;
-                }
-
-                // ?? Track referer chain
-                refererMap.set(url, request.loadedUrl);
-
-                await crawler.addRequests([{
-                    url,
-                    userData: { label: 'DETAIL' },
-                    uniqueKey: url,
-                }]);
-                processedUrls.add(url);
-                enqueuedCount++;
-
-                // ?? Natural pacing between enqueuing
-                await sleep(jitter(50, 150));
-
-                // Stop if we have enough jobs queued
-                if (processedUrls.size >= detailQueueLimit) {
-                    break;
-                }
-            }
-            
-            log.info(`📤 Enqueued ${enqueuedCount} jobs. Total queued: ${processedUrls.size}, Total scraped: ${pushedCount}`);
-            
-            // Find next page - only paginate if we need more jobs
-            const $next = $('a[rel="next"], a.next, .pagination a:contains("Next")').first();
-            if ($next.length && processedUrls.size < detailQueueLimit && pushedCount < results_wanted) {
-                const nextHref = $next.attr('href');
-                if (nextHref) {
-                    const nextUrl = new URL(nextHref, request.loadedUrl).href;
-                    log.info(`➡️ Next page: ${nextUrl}`);
-                    
-                    // 🎓 Track referer for pagination
-                    refererMap.set(nextUrl, request.loadedUrl);
-                    
-                    await crawler.addRequests([{
-                        url: nextUrl,
-                        userData: { label: 'LIST' },
-                        uniqueKey: nextUrl,
-                    }]);
-                }
-            }
-            
-            return;
-        }
-        
-        // === HANDLE JOB DETAIL PAGES ===
-        if (request.userData.label === 'DETAIL') {
-            if (pushedCount >= results_wanted) {
-                log.info(`? Reached target: ${pushedCount}/${results_wanted}`);
-                return;
-            }
-            
-            log.info('?? Extracting job details...');
-            
-            await sleep(readingDelay);
-            
-            const jsonLd = extractJsonLd($);
-            const embeddedJobData = extractEmbeddedJobPayload($);
-            const meta = extractJobMeta($);
-            const descData = extractDescription($, jsonLd, embeddedJobData);
-            
-            let title = $('h1').first().text().trim();
-            if (!title) {
-                title = $('meta[property="og:title"]').attr('content')?.trim() ||
-                    jsonLd?.title?.trim() ||
-                    embeddedJobData?.title ||
-                    embeddedJobData?.jobTitle ||
-                    '';
-            }
-
-            if (!title) {
-                const bodyText = $('body').text().toLowerCase();
-                if (/log in|sign in|become a member|join flexjobs/.test(bodyText)) {
-                    log.warning('?? Detail page requires authentication, skipping.');
-                } else {
-                    log.warning('?? No title found - possibly blocked or wrong page');
-                    if (debugMode) {
-                        await Actor.setValue(`no-title-${Date.now()}.html`, $.html());
+            if (Array.isArray(node?.['@graph'])) {
+                for (const graphNode of node['@graph']) {
+                    if (graphNode?.['@type'] === 'JobPosting' && graphNode?.description) {
+                        candidates.push(graphNode.description);
                     }
                 }
-                return;
-            }
-            
-            const company = extractCompany($, meta, jsonLd, descData.text || embeddedJobData?.companyName);
-            const datePosted = extractDatePosted($, meta, jsonLd, embeddedJobData);
-            
-            if (debugMode) {
-                log.debug(`?? Extraction results for "${title}"`);
-                log.debug(`   Company: ${company || 'NOT FOUND'}`);
-                log.debug(`   Description source: ${descData.source}`);
-                log.debug(`   Date Posted: ${datePosted || jsonLd?.datePosted || 'NOT FOUND'}`);
-            }
-            
-            const job = {
-                source: 'flexjobs',
-                url: request.loadedUrl,
-                title,
-                company,
-                location: extractLocation(meta, jsonLd),
-                remote_level: meta.remote_level || null,
-                job_type: meta.job_type || null,
-                schedule: meta.schedule || (jsonLd?.employmentType ? 
-                    String(jsonLd.employmentType).replace(/_/g, '-') : null),
-                salary: meta.salary || (jsonLd?.baseSalary?.value?.value || 
-                    jsonLd?.baseSalary?.value || null),
-                benefits: meta.benefits || embeddedJobData?.benefits || null,
-                career_level: meta.career_level || null,
-                description_html: descData.html,
-                description_text: descData.text,
-                description_source: descData.source,
-                date_posted: datePosted,
-                valid_through: jsonLd?.validThrough || embeddedJobData?.validThrough || null,
-                scraped_at: new Date().toISOString(),
-            };
-            
-            if (!job.title) {
-                log.warning('?? Missing title for job');
-                if (debugMode) {
-                    await Actor.setValue(`insufficient-${Date.now()}.json`, job);
-                }
-                return;
-            }
-            
-            const missingFields = validateJob(job, { debugMode, url: request.loadedUrl });
-            if (missingFields.length) {
-                log.warning(`?? Missing critical fields for ${job.title}: ${missingFields.join(', ')}`);
-            }
-            
-            log.info(`? [${pushedCount + 1}/${results_wanted}] ${job.title} @ ${job.company || 'Unknown'}`);
-            
-            await Actor.pushData(job);
-            pushedCount++;
-            
-            if (session) {
-                session.markGood();
             }
         }
-    },
-    
-    failedRequestHandler: async ({ request, error }, { session }) => {
-        log.error(`❌ Request failed: ${request.url}`);
-        log.error(`Error: ${error.message}`);
-        
-        // 🎓 Exponential backoff with jitter
-        const retryCount = request.retryCount || 0;
-        if (retryCount < 8) {
-            const backoffDelay = exponentialBackoff(retryCount);
-            log.info(`⏳ Backing off for ${backoffDelay}ms before retry ${retryCount + 1}`);
-            await sleep(backoffDelay);
-        }
-        
-        // 🎓 Retire session on repeated failures
-        if (session && (error.message.includes('403') || error.message.includes('Blocked'))) {
-            log.warning(`🔄 Retiring session due to blocking`);
-            session.retire();
-        }
-        
-        if (debugMode) {
-            log.error(`Stack: ${error.stack}`);
-        }
-    },
-});
+    });
 
-// ---------- Start Crawling ----------
-log.info('🚀 Starting FlexJobs scraper...');
-log.info(`📊 Configuration: ${maxConcurrency} concurrent requests, ${results_wanted} jobs target`);
-log.info(`🔗 Starting URLs: ${startUrls.join(', ')}`);
+    // Fallback selectors for visible full descriptions on unlocked jobs.
+    const selectorText = normalizeWhitespace($([
+        '[data-testid*="job-description"]',
+        '[class*="job-description"]',
+        '[class*="description"]',
+        'main article',
+        'main',
+    ].join(',')).first().text());
+    if (selectorText && !isLikelyLockedDescription(selectorText)) {
+        candidates.push(selectorText);
+    }
 
-await crawler.run(
-    startUrls.map(url => ({
+    return candidates;
+}
+
+function buildJobKey(job) {
+    return pickFirst(
+        job.job_id && `id:${job.job_id}`,
+        job.url && `url:${job.url}`,
+        job.slug && `slug:${job.slug}`,
+        `${job.title || ''}|${job.company || ''}|${job.location || ''}`,
+    );
+}
+
+function isPublicJobUrl(value) {
+    return typeof value === 'string' && /\/publicjobs\//i.test(value);
+}
+
+function likelyJobObject(candidate) {
+    if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) return false;
+
+    const hasCoreShape = Boolean(
+        pickFirst(candidate.id, candidate.jobId, candidate.uuid, candidate.slug)
+        && pickFirst(candidate.title, candidate.jobTitle, candidate.jobSummary)
+        && pickFirst(candidate.company, candidate.companyName, candidate.jobLocations, candidate.remoteOptions),
+    );
+    if (hasCoreShape) return true;
+
+    const possibleUrl = pickFirst(
+        candidate.url,
+        candidate.jobUrl,
+        candidate.job_url,
+        candidate.publicUrl,
+        candidate.link,
+        candidate.href,
+    );
+    if (isPublicJobUrl(String(possibleUrl || ''))) return true;
+
+    if (candidate.category && !candidate.title && !candidate.jobTitle) return false;
+
+    const keys = Object.keys(candidate).map((k) => k.toLowerCase());
+    const patterns = [
+        'id', 'title', 'jobtitle', 'name', 'company', 'employer', 'location', 'joblocation',
+        'url', 'joburl', 'slug', 'posted', 'salary', 'employmenttype', 'remote', 'jobsummary',
+    ];
+    const score = patterns.reduce((acc, needle) => acc + (keys.some((k) => k.includes(needle)) ? 1 : 0), 0);
+    return score >= 6;
+}
+
+function collectJobObjects(root) {
+    const found = [];
+    const stack = [root];
+    const visited = new Set();
+
+    while (stack.length) {
+        const current = stack.pop();
+        if (!current || typeof current !== 'object') continue;
+        if (visited.has(current)) continue;
+        visited.add(current);
+
+        if (Array.isArray(current)) {
+            for (const item of current) stack.push(item);
+            continue;
+        }
+
+        if (likelyJobObject(current)) {
+            found.push(current);
+        }
+
+        for (const nested of Object.values(current)) {
+            if (nested && typeof nested === 'object') {
+                stack.push(nested);
+            }
+        }
+    }
+
+    return found;
+}
+
+function buildPublicJobUrl(source, baseUrl, title, slug, jobId) {
+    const directUrl = toAbsoluteUrl(
+        pickFirst(source.url, source.jobUrl, source.job_url, source.publicUrl, source.link, source.href),
+        baseUrl,
+    );
+    if (isPublicJobUrl(String(directUrl || ''))) return directUrl;
+
+    const cleanedSlug = normalizeString(slug);
+    if (cleanedSlug) {
+        const slugUrl = cleanedSlug.startsWith('http')
+            ? toAbsoluteUrl(cleanedSlug, baseUrl)
+            : toAbsoluteUrl(`/publicjobs/${cleanedSlug}`, baseUrl);
+        if (isPublicJobUrl(String(slugUrl || ''))) return slugUrl;
+    }
+
+    if (title && jobId) {
+        const titleSlug = slugify(title);
+        const generatedUrl = toAbsoluteUrl(`/publicjobs/${titleSlug}-${jobId}`, baseUrl);
+        if (isPublicJobUrl(String(generatedUrl || ''))) return generatedUrl;
+    }
+
+    return null;
+}
+
+function getCategoryNames(value) {
+    if (!Array.isArray(value)) return null;
+    return normalizeStringArray(value.map((item) => (
+        typeof item === 'string'
+            ? item
+            : pickFirst(item?.name, item?.title, item?.slug)
+    )));
+}
+
+function formatSalaryText(source) {
+    const explicit = normalizeString(pickFirst(
+        source.salaryRange,
+        source.salary,
+        source.compensation,
+        source.pay,
+        source.salaryText,
+    ));
+    if (explicit) return explicit;
+
+    const min = normalizeNumber(source.salaryMin);
+    const max = normalizeNumber(source.salaryMax);
+    const unit = normalizeString(source.salaryUnit);
+    const currency = normalizeString(source.salaryCurrency);
+
+    if (min === null && max === null) return null;
+    if (min === 0 && max === 0) return null;
+    const minText = min !== null ? String(min) : '';
+    const maxText = max !== null ? String(max) : '';
+    const range = minText && maxText ? `${minText}-${maxText}` : (minText || maxText);
+    return normalizeString(`${currency || ''} ${range} ${unit || ''}`);
+}
+
+function normalizeJobRecord(source, baseUrl) {
+    const title = normalizeString(pickFirst(
+        source.title,
+        source.jobTitle,
+        source.job_title,
+        source.name,
+        source.position,
+    ));
+
+    const jobId = normalizeString(pickFirst(
+        source.id,
+        source.jobId,
+        source.jobID,
+        source.uuid,
+        source.referenceId,
+        source.matchID,
+    ));
+    const slug = normalizeString(pickFirst(source.slug, source.jobSlug));
+
+    const companyName = normalizeString(pickFirst(
+        source.company?.name,
+        source.company,
+        source.companyName,
+        source.company_name,
+        source.employer,
+        source.organization,
+        source.hiringOrganization?.name,
+    ));
+
+    const jobLocations = normalizeStringArray(pickFirst(source.jobLocations, source.locations));
+    const allowedCandidateLocations = normalizeStringArray(source.allowedCandidateLocation);
+    const states = normalizeStringArray(source.states);
+    const countries = normalizeStringArray(source.countries);
+    const cities = normalizeStringArray(source.cities);
+
+    const location = normalizeString(pickFirst(
+        source.location,
+        source.jobLocation,
+        source.city,
+        source.region,
+        source.country,
+        source.locationText,
+        jobLocations?.[0],
+        allowedCandidateLocations?.[0],
+    ));
+
+    const remoteOptions = normalizeStringArray(source.remoteOptions);
+    const jobSchedules = normalizeStringArray(source.jobSchedules);
+    const jobTypes = normalizeStringArray(source.jobTypes);
+
+    const url = buildPublicJobUrl(source, baseUrl, title, slug, jobId);
+    if (!isPublicJobUrl(String(url || ''))) {
+        return null;
+    }
+
+    const company = source.company && typeof source.company === 'object'
+        ? normalizeString(source.company.name)
+        : companyName;
+
+    const categoryNames = getCategoryNames(source.categories);
+    const jobCategoryNames = getCategoryNames(source.jobCategories);
+    const rawSalaryMin = normalizeNumber(source.salaryMin);
+    const rawSalaryMax = normalizeNumber(source.salaryMax);
+    const salaryMin = rawSalaryMin === 0 && rawSalaryMax === 0 ? null : rawSalaryMin;
+    const salaryMax = rawSalaryMin === 0 && rawSalaryMax === 0 ? null : rawSalaryMax;
+
+    const description = normalizeString(pickFirst(
+        source.description,
+        source.jobDescription,
+        source.fullDescription,
+        source.jobSummary,
+        source.snippet,
+        source.summary,
+        source.shortDescription,
+    ));
+
+    const coordinates = source.coordinates && typeof source.coordinates === 'object'
+        ? compactObject({
+            latitude: pickFirst(source.coordinates.lat, source.coordinates.latitude),
+            longitude: pickFirst(source.coordinates.lng, source.coordinates.longitude),
+        })
+        : null;
+
+    const job = compactObject({
+        source: 'flexjobs',
+        source_type: '_next_data',
         url,
-        userData: { label: 'LIST' },
-        uniqueKey: url,
-    }))
-);
+        title,
+        company,
+        company_id: normalizeString(source.company?.companyId),
+        company_slug: normalizeString(source.company?.slug),
+        company_logo: toAbsoluteUrl(source.company?.logo, baseUrl),
+        location,
+        job_locations: jobLocations,
+        allowed_candidate_locations: allowedCandidateLocations,
+        states,
+        countries,
+        cities,
+        remote_options: remoteOptions,
+        remote_level: pickFirst(
+            remoteOptions?.[0],
+            source.remoteLevel,
+            source.remoteType,
+            source.jobLocationType,
+            source.workplaceType,
+        ),
+        job_types: jobTypes,
+        job_type: pickFirst(jobTypes?.[0], source.jobType, source.type, source.employmentType),
+        job_schedules: jobSchedules,
+        schedule: pickFirst(jobSchedules?.[0], source.schedule, source.workSchedule, source.shift),
+        salary: formatSalaryText(source),
+        salary_min: salaryMin,
+        salary_max: salaryMax,
+        salary_unit: normalizeString(source.salaryUnit),
+        salary_currency: normalizeString(source.salaryCurrency),
+        career_level: pickFirst(source.careerLevel, source.seniority, source.experienceLevel),
+        category: pickFirst(jobCategoryNames?.[0], categoryNames?.[0], source.category, source.jobCategory, source.department),
+        categories: categoryNames,
+        job_categories: jobCategoryNames,
+        tags: normalizeStringArray(source.tags),
+        education_levels: normalizeStringArray(source.educationLevels),
+        description_text: description,
+        description_source: 'listing_summary',
+        job_summary: normalizeString(source.jobSummary),
+        date_posted: normalizeDate(pickFirst(source.datePosted, source.postedAt, source.postedDate, source.createdAt)),
+        created_on: normalizeDate(source.createdOn),
+        valid_through: normalizeDate(pickFirst(source.validThrough, source.expiresAt, source.expirationDate, source.expireOn)),
+        job_id: jobId,
+        slug,
+        apply_url: toAbsoluteUrl(source.applyUrl, baseUrl),
+        travel_required: normalizeString(source.travelRequired),
+        coordinates,
+        is_flexible_schedule: source.isFlexibleSchedule,
+        is_telecommute: source.isTelecommute,
+        is_freelancing_contract: source.isFreelancingContract,
+        featured: source.featured,
+        is_free_job: source.isFreeJob,
+        hosted: source.hosted,
+        track_properties: compactObject(source.trackProperties),
+        scraped_at: new Date().toISOString(),
+    });
 
-log.info(`✅ Scraping complete! Successfully scraped ${pushedCount} jobs`);
-log.info(`📈 Stats: ${processedUrls.size} URLs processed, ${pushedCount} jobs saved`);
+    return job;
+}
+
+function extractEmbeddedJsonPayloads($, html) {
+    const payloads = [];
+
+    const nextDataText = $('#__NEXT_DATA__').text();
+    if (nextDataText) {
+        const parsed = safeJsonParse(nextDataText);
+        if (parsed) payloads.push(parsed);
+    }
+
+    $('script[type="application/json"], script[type="application/ld+json"]').each((_, el) => {
+        const raw = $(el).contents().text();
+        if (!raw || raw.length < 20) return;
+        const parsed = safeJsonParse(raw);
+        if (parsed) payloads.push(parsed);
+    });
+
+    const assignmentMatches = html.match(/window\.(?:__NEXT_DATA__|__INITIAL_STATE__|__APOLLO_STATE__)\s*=\s*(\{[\s\S]*?\});/g) || [];
+    for (const match of assignmentMatches) {
+        const jsonText = match.replace(/^[^=]*=/, '').replace(/;\s*$/, '').trim();
+        const parsed = safeJsonParse(jsonText);
+        if (parsed) payloads.push(parsed);
+    }
+
+    return payloads;
+}
+
+function extractKnownPathJobs(payload) {
+    const out = [];
+    const roots = [
+        payload?.props?.pageProps,
+        payload?.pageProps,
+    ].filter(Boolean);
+
+    for (const root of roots) {
+        const categoryData = root?.categoryData;
+        if (categoryData && typeof categoryData === 'object') {
+            for (const section of Object.values(categoryData)) {
+                if (Array.isArray(section?.results)) {
+                    out.push(...section.results);
+                }
+            }
+        }
+
+        const jobsDataResults = root?.jobsData?.jobs?.results;
+        if (Array.isArray(jobsDataResults)) {
+            out.push(...jobsDataResults);
+        }
+
+        if (Array.isArray(root?.jobs)) {
+            out.push(...root.jobs);
+        }
+    }
+
+    return out;
+}
+
+function extractBuildIdFromText(text) {
+    if (!text || typeof text !== 'string') return null;
+    const fromJson = text.match(/"buildId"\s*:\s*"([^"]+)"/i)?.[1];
+    if (fromJson) return fromJson;
+    const fromStatic = text.match(/_next\/static\/([^/]+)\/_buildManifest\.js/i)?.[1];
+    return fromStatic || null;
+}
+
+function buildNextDataApiUrl(pageUrl, buildId) {
+    if (!buildId) return null;
+    try {
+        const parsed = new URL(pageUrl);
+        let pathname = parsed.pathname || '/';
+
+        if (pathname.endsWith('/')) pathname = pathname.slice(0, -1);
+        if (!pathname) pathname = '/index';
+        const jsonPath = pathname.endsWith('.json') ? pathname : `${pathname}.json`;
+
+        return `${parsed.origin}/_next/data/${buildId}${jsonPath}${parsed.search}`;
+    } catch {
+        return null;
+    }
+}
+
+async function fetchNextDataApiPayload(pageUrl, buildId) {
+    const apiUrl = buildNextDataApiUrl(pageUrl, buildId);
+    if (!apiUrl) return null;
+
+    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
+
+    try {
+        const response = await gotScraping.get(apiUrl, {
+            proxyUrl,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
+                'Accept': 'application/json,text/plain,*/*',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Referer': pageUrl,
+                'x-nextjs-data': '1',
+            },
+            timeout: { request: 45000 },
+            throwHttpErrors: false,
+        });
+
+        if (response.statusCode >= 400) return null;
+        return safeJsonParse(String(response.body || ''));
+    } catch (error) {
+        log.debug(`Failed _next/data fetch for ${pageUrl}: ${error.message}`);
+        return null;
+    }
+}
+
+async function discoverBuildId() {
+    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
+    const probeUrl = 'https://www.flexjobs.com/_next/data/BUILD_ID/remote-jobs.json';
+
+    try {
+        const response = await gotScraping.get(probeUrl, {
+            proxyUrl,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
+                'Accept': 'application/json,text/plain,*/*',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Referer': 'https://www.flexjobs.com/remote-jobs',
+                'x-nextjs-data': '1',
+            },
+            timeout: { request: 45000 },
+            throwHttpErrors: false,
+        });
+
+        const body = String(response.body || '');
+        const buildId = extractBuildIdFromText(body);
+        return buildId || null;
+    } catch {
+        return null;
+    }
+}
+
+function discoverNumericNextPageUrl(currentUrl, maxPages) {
+    if (!isListingPageUrl(currentUrl)) return null;
+    try {
+        const parsed = new URL(currentUrl);
+        const currentPage = Number(parsed.searchParams.get('page') || '1');
+        const page = Number.isFinite(currentPage) && currentPage > 0 ? currentPage : 1;
+        if (page >= maxPages) return null;
+        parsed.searchParams.set('page', String(page + 1));
+        return normalizeQueueUrl(parsed.href);
+    } catch {
+        return null;
+    }
+}
+
+function extractFallbackDomJobs($, baseUrl) {
+    const jobs = [];
+    const links = $('a[href*="/publicjobs/"]');
+
+    const buildTitleFromUrl = (url) => {
+        const match = url.match(/\/publicjobs\/([^/?#]+)/i);
+        if (!match?.[1]) return null;
+        const slug = match[1].replace(/-[0-9a-f]{8}-[0-9a-f-]{27,}$/i, '');
+        const spaced = slug.replace(/-/g, ' ').trim();
+        return spaced ? spaced.replace(/\b\w/g, (c) => c.toUpperCase()) : null;
+    };
+
+    links.each((_, el) => {
+        const href = $(el).attr('href');
+        const url = toAbsoluteUrl(href, baseUrl);
+        if (!url) return;
+
+        const rawTitle = normalizeWhitespace($(el).text());
+        const title = buildTitleFromUrl(url) || rawTitle;
+        if (!title) return;
+
+        jobs.push(compactObject({
+            source: 'flexjobs',
+            url,
+            title,
+            location: null,
+            description_text: null,
+            scraped_at: new Date().toISOString(),
+        }));
+    });
+
+    return jobs;
+}
+
+function discoverNextPageUrls($, payloads, currentUrl) {
+    const nextUrls = new Set();
+
+    // 1) Traditional next-page controls
+    const domNextHref = $('a[rel="next"], .pagination a.next, a[aria-label*="next" i]').first().attr('href');
+    addListingUrl(nextUrls, domNextHref, currentUrl);
+
+    // 2) Category/listing links visible on listing pages.
+    $('a[href*="/remote-jobs"]').each((_, el) => {
+        const href = $(el).attr('href');
+        addListingUrl(nextUrls, href, currentUrl);
+    });
+
+    for (const payload of payloads) {
+        // 3) Known category structure in Next payloads.
+        const pageProps = payload?.props?.pageProps || payload?.pageProps;
+        if (Array.isArray(pageProps?.categories)) {
+            for (const category of pageProps.categories) {
+                addListingUrl(nextUrls, category?.url, currentUrl);
+                if (category?.slug) addListingUrl(nextUrls, `/remote-jobs/${category.slug}`, currentUrl);
+            }
+        }
+
+        // 4) Generic traversal for remote-jobs URLs in payload strings.
+        const stack = [payload];
+        const visited = new Set();
+        while (stack.length) {
+            const node = stack.pop();
+            if (!node || typeof node !== 'object') continue;
+            if (visited.has(node)) continue;
+            visited.add(node);
+
+            if (Array.isArray(node)) {
+                for (const item of node) stack.push(item);
+                continue;
+            }
+
+            for (const value of Object.values(node)) {
+                if (typeof value === 'string' && /\/remote-jobs/i.test(value)) {
+                    addListingUrl(nextUrls, value, currentUrl);
+                } else if (value && typeof value === 'object') {
+                    stack.push(value);
+                }
+            }
+        }
+    }
+
+    return [...nextUrls];
+}
+
+async function fetchListingPage(url) {
+    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
+
+    const response = await gotScraping.get(url, {
+        proxyUrl,
+        headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
+            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Referer': 'https://www.google.com/',
+            'Upgrade-Insecure-Requests': '1',
+        },
+        timeout: { request: 45000 },
+        throwHttpErrors: false,
+    });
+
+    if (response.statusCode >= 400) {
+        throw new Error(`Request failed (${response.statusCode}) for ${url}`);
+    }
+
+    return String(response.body || '');
+}
+
+async function fetchDetailPageHtml(url) {
+    if (detailFetchBlocked) return null;
+
+    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
+    try {
+        const response = await gotScraping.get(url, {
+            proxyUrl,
+            headers: {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'en-US,en;q=0.9',
+                'Referer': 'https://www.flexjobs.com/remote-jobs',
+                'Upgrade-Insecure-Requests': '1',
+            },
+            timeout: { request: 45000 },
+            throwHttpErrors: false,
+        });
+
+        if (response.statusCode === 401 || response.statusCode === 403) {
+            if (!proxyConfig) detailFetchBlocked = true;
+            return null;
+        }
+        if (response.statusCode >= 400) return null;
+
+        const html = String(response.body || '');
+        if (!html) return null;
+        return html;
+    } catch {
+        return null;
+    }
+}
+
+async function enrichJobDescription(job) {
+    if (!job?.url) return job;
+    const currentDescription = normalizeString(job.description_text);
+    if (currentDescription && !isLikelyTruncatedDescription(currentDescription)) {
+        return job;
+    }
+
+    const html = await fetchDetailPageHtml(job.url);
+    if (!html) return job;
+
+    detailDescriptionFetches++;
+    const candidates = extractDescriptionFromDetailHtml(html);
+    const best = chooseBetterDescription(currentDescription, candidates);
+    if (!best) return job;
+
+    detailDescriptionEnriched++;
+    return {
+        ...job,
+        description_text: best,
+        description_source: 'detail_page',
+    };
+}
+
+log.info(`Starting API-first FlexJobs extraction. Target: ${results_wanted} results`);
+
+knownBuildId = await discoverBuildId();
+if (knownBuildId) {
+    log.info(`Discovered Next.js buildId: ${knownBuildId}`);
+}
+
+while (queue.length && savedCount < results_wanted && pagesVisited < (maxPagesPerList * startUrls.length)) {
+    const currentUrl = queue.shift();
+    pagesVisited++;
+
+    log.info(`Fetching listing page ${pagesVisited}: ${currentUrl}`);
+
+    let html = '';
+    try {
+        html = await fetchListingPage(currentUrl);
+    } catch (error) {
+        if (!knownBuildId) {
+            log.warning(`Skipping page due to fetch error: ${error.message}`);
+            continue;
+        }
+        log.warning(`Listing HTML fetch failed (${error.message}). Continuing with _next/data fallback.`);
+    }
+
+    const $ = cheerio.load(html);
+    const payloads = extractEmbeddedJsonPayloads($, html);
+
+    const embeddedBuildId = payloads.find((payload) => typeof payload?.buildId === 'string')?.buildId || null;
+    if (embeddedBuildId) knownBuildId = embeddedBuildId;
+
+    if (knownBuildId) {
+        const nextDataApiPayload = await fetchNextDataApiPayload(currentUrl, knownBuildId);
+        if (nextDataApiPayload) {
+            payloads.unshift(nextDataApiPayload);
+            if (typeof nextDataApiPayload?.buildId === 'string') {
+                knownBuildId = nextDataApiPayload.buildId;
+            }
+        }
+    }
+
+    const jobsFromJson = [];
+    const pageJobKeys = new Set();
+    for (const payload of payloads) {
+        const knownPathCandidates = extractKnownPathJobs(payload);
+        const candidates = knownPathCandidates.length ? knownPathCandidates : collectJobObjects(payload);
+        for (const candidate of candidates) {
+            const normalized = normalizeJobRecord(candidate, currentUrl);
+            if (normalized?.title || normalized?.url) {
+                const localKey = buildJobKey(normalized);
+                if (localKey && pageJobKeys.has(localKey)) continue;
+                if (localKey) pageJobKeys.add(localKey);
+                jobsFromJson.push(normalized);
+            }
+        }
+    }
+
+    const fallbackJobs = jobsFromJson.length ? [] : extractFallbackDomJobs($, currentUrl);
+    const mergedJobs = [...jobsFromJson, ...fallbackJobs];
+
+    const toPush = [];
+    for (const job of mergedJobs) {
+        if (!job) continue;
+        const key = buildJobKey(job);
+        if (!key) continue;
+
+        if (seenJobKeys.has(key)) {
+            duplicateCount++;
+            continue;
+        }
+
+        const beforeCompactNulls = JSON.stringify(job).match(/:null/g)?.length || 0;
+        const cleaned = compactObject(job);
+        const afterCompactNulls = JSON.stringify(cleaned).match(/:null/g)?.length || 0;
+        nullCleanedCount += Math.max(0, beforeCompactNulls - afterCompactNulls);
+
+        if (!cleaned?.title && !cleaned?.url) continue;
+        if (!isPublicJobUrl(String(cleaned?.url || ''))) continue;
+
+        const enriched = await enrichJobDescription(cleaned);
+        seenJobKeys.add(key);
+        toPush.push(enriched);
+
+        if (savedCount + toPush.length >= results_wanted) break;
+    }
+
+    if (toPush.length) {
+        await Actor.pushData(toPush);
+        savedCount += toPush.length;
+        log.info(`Saved ${toPush.length} records from page. Total: ${savedCount}/${results_wanted}`);
+    }
+
+    const nextUrls = discoverNextPageUrls($, payloads, currentUrl);
+    const numericNext = discoverNumericNextPageUrl(currentUrl, maxPagesPerList);
+    if (numericNext) nextUrls.push(numericNext);
+    let queuedFromDiscovery = 0;
+    for (const nextUrl of nextUrls) {
+        if (queued.has(nextUrl)) continue;
+        queued.add(nextUrl);
+        queue.push(nextUrl);
+        queuedFromDiscovery++;
+    }
+    if (queuedFromDiscovery) {
+        log.info(`Queued ${queuedFromDiscovery} additional listing URLs. Queue size: ${queue.length}`);
+    }
+}
+
+log.info(`Extraction complete. Saved: ${savedCount}`);
+log.info(`Duplicates skipped: ${duplicateCount}`);
+log.info(`Null fields cleaned: ${nullCleanedCount}`);
+log.info(`Pages visited: ${pagesVisited}`);
+log.info(`Detail pages fetched for descriptions: ${detailDescriptionFetches}`);
+log.info(`Descriptions enriched from detail pages: ${detailDescriptionEnriched}`);
 
 await Actor.exit();

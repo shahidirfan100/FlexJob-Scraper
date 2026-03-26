@@ -1,14 +1,12 @@
 {
-  "query": "admin",
-  "location": "Worldwide",
-  "timeRange": "24h",
-  "maxJobs": 50,
-  "collectOnly": false,
-  "maxConcurrency": 5,
+  "startUrls": [
+    "https://www.flexjobs.com/remote-jobs",
+    "https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now"
+  ],
+  "results_wanted": 20,
+  "maxPagesPerList": 25,
   "proxyConfiguration": {
-    "useApifyProxy": true,
-    "groups": [
-      "RESIDENTIAL"
-    ]
+    "useApifyProxy": false
   }
 }
+
