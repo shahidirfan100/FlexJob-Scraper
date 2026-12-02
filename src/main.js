@@ -1,6 +1,6 @@
 import { Actor, log } from 'apify';
-import { gotScraping } from 'got-scraping';
 import * as cheerio from 'cheerio';
+import { Impit } from 'impit';
 
 await Actor.init();
 
@@ -19,6 +19,20 @@ const proxyConfig = proxyConfiguration
     ? await Actor.createProxyConfiguration(proxyConfiguration)
     : undefined;
 
+// One client for the run keeps the TLS profile, cookies and pool stable; Firefox matches the original browser profile.
+const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
+const httpClient = new Impit({
+    browser: 'firefox',
+    ...(proxyUrl && { proxyUrl }),
+    timeout: 20000,
+});
+
+const kvStore = await Actor.openKeyValueStore('flexjobs-scraper-cache');
+const BUILD_ID_KEY = 'nextBuildId';
+const MAX_REQUEST_RETRIES = 3;
+const DETAIL_ENRICH_BUDGET_MS = 60000;
+const detailEnrichDeadline = Date.now() + DETAIL_ENRICH_BUDGET_MS;
+
 const seenJobKeys = new Set();
 const queued = new Set();
 const queue = [];
@@ -31,6 +45,8 @@ let detailDescriptionFetches = 0;
 let detailDescriptionEnriched = 0;
 let detailFetchBlocked = false;
 let knownBuildId = null;
+let failedPageFetches = 0;
+let payloadPages = 0;
 
 for (const url of startUrls) {
     if (typeof url !== 'string' || !url.trim()) continue;
@@ -217,26 +233,26 @@ function isLikelyTruncatedDescription(value) {
     return text.length < 260;
 }
 
-function collectTextFragments(input, bucket = []) {
-    if (!input) return bucket;
+function collectTextFragments(node, bucket = []) {
+    if (!node) return bucket;
 
-    if (typeof input === 'string') {
-        const text = normalizeWhitespace(input);
+    if (typeof node === 'string') {
+        const text = normalizeWhitespace(node);
         if (text && !isLikelyLockedDescription(text)) {
             bucket.push(text);
         }
         return bucket;
     }
 
-    if (Array.isArray(input)) {
-        for (const value of input) {
+    if (Array.isArray(node)) {
+        for (const value of node) {
             collectTextFragments(value, bucket);
         }
         return bucket;
     }
 
-    if (typeof input === 'object') {
-        for (const value of Object.values(input)) {
+    if (typeof node === 'object') {
+        for (const value of Object.values(node)) {
             collectTextFragments(value, bucket);
         }
     }
@@ -698,53 +714,45 @@ async function fetchNextDataApiPayload(pageUrl, buildId) {
     const apiUrl = buildNextDataApiUrl(pageUrl, buildId);
     if (!apiUrl) return null;
 
-    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
-
+    let response;
     try {
-        const response = await gotScraping.get(apiUrl, {
-            proxyUrl,
+        response = await requestWithRetry(apiUrl, {
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-                'Accept': 'application/json,text/plain,*/*',
-                'Accept-Language': 'en-US,en;q=0.9',
                 'Referer': pageUrl,
                 'x-nextjs-data': '1',
             },
-            timeout: { request: 45000 },
-            throwHttpErrors: false,
-        });
-
-        if (response.statusCode >= 400) return null;
-        return safeJsonParse(String(response.body || ''));
+            timeout: 20000,
+        }, `_next/data ${pageUrl}`);
     } catch (error) {
         log.debug(`Failed _next/data fetch for ${pageUrl}: ${error.message}`);
         return null;
     }
+
+    if (!response || response.status >= 400) return null;
+
+    const payload = safeJsonParse(await response.text());
+    if (payload && typeof payload.buildId === 'string') {
+        await cacheBuildId(payload.buildId);
+    }
+    return payload;
 }
 
-async function discoverBuildId() {
-    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
-    const probeUrl = 'https://www.flexjobs.com/_next/data/BUILD_ID/remote-jobs.json';
-
+async function readCachedBuildId() {
     try {
-        const response = await gotScraping.get(probeUrl, {
-            proxyUrl,
-            headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-                'Accept': 'application/json,text/plain,*/*',
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Referer': 'https://www.flexjobs.com/remote-jobs',
-                'x-nextjs-data': '1',
-            },
-            timeout: { request: 45000 },
-            throwHttpErrors: false,
-        });
-
-        const body = String(response.body || '');
-        const buildId = extractBuildIdFromText(body);
-        return buildId || null;
+        const cached = await kvStore.getValue(BUILD_ID_KEY);
+        return typeof cached === 'string' && cached ? cached : null;
     } catch {
         return null;
+    }
+}
+
+async function cacheBuildId(buildId) {
+    if (!buildId || buildId === knownBuildId) return;
+    knownBuildId = buildId;
+    try {
+        await kvStore.setValue(BUILD_ID_KEY, buildId);
+    } catch {
+        // The cache is best-effort; a failed write must not fail the run.
     }
 }
 
@@ -799,18 +807,18 @@ function extractFallbackDomJobs($, baseUrl) {
 function discoverNextPageUrls($, payloads, currentUrl) {
     const nextUrls = new Set();
 
-    // 1) Traditional next-page controls
+    // Traditional next-page controls
     const domNextHref = $('a[rel="next"], .pagination a.next, a[aria-label*="next" i]').first().attr('href');
     addListingUrl(nextUrls, domNextHref, currentUrl);
 
-    // 2) Category/listing links visible on listing pages.
+    // Category links visible on listing pages.
     $('a[href*="/remote-jobs"]').each((_, el) => {
         const href = $(el).attr('href');
         addListingUrl(nextUrls, href, currentUrl);
     });
 
     for (const payload of payloads) {
-        // 3) Known category structure in Next payloads.
+        // Category structure in Next payloads.
         const pageProps = payload?.props?.pageProps || payload?.pageProps;
         if (Array.isArray(pageProps?.categories)) {
             for (const category of pageProps.categories) {
@@ -819,7 +827,7 @@ function discoverNextPageUrls($, payloads, currentUrl) {
             }
         }
 
-        // 4) Generic traversal for remote-jobs URLs in payload strings.
+        // Remote-jobs URLs found anywhere in the payload.
         const stack = [payload];
         const visited = new Set();
         while (stack.length) {
@@ -846,54 +854,80 @@ function discoverNextPageUrls($, payloads, currentUrl) {
     return [...nextUrls];
 }
 
-async function fetchListingPage(url) {
-    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
-
-    const response = await gotScraping.get(url, {
-        proxyUrl,
-        headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-            'Accept-Language': 'en-US,en;q=0.9',
-            'Referer': 'https://www.google.com/',
-            'Upgrade-Insecure-Requests': '1',
-        },
-        timeout: { request: 45000 },
-        throwHttpErrors: false,
+function sleep(ms) {
+    return new Promise((resolve) => {
+        setTimeout(resolve, ms);
     });
+}
 
-    if (response.statusCode >= 400) {
-        throw new Error(`Request failed (${response.statusCode}) for ${url}`);
+function isRetryableStatus(statusCode) {
+    return statusCode === 403 || statusCode === 408 || statusCode === 429 || statusCode >= 500;
+}
+
+function retryDelayMs(attempt, response) {
+    const retryAfter = Number(response?.headers?.get('retry-after'));
+    if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1000, 15000);
+    return Math.min(1000 * 2 ** (attempt - 1), 8000) + Math.floor(Math.random() * 400);
+}
+
+async function requestWithRetry(url, options, label) {
+    let lastError = null;
+    for (let attempt = 1; attempt <= MAX_REQUEST_RETRIES; attempt++) {
+        try {
+            const response = await httpClient.fetch(url, options);
+            if (isRetryableStatus(response.status) && attempt < MAX_REQUEST_RETRIES) {
+                const wait = retryDelayMs(attempt, response);
+                log.warning(`${label} returned HTTP ${response.status}; retry ${attempt}/${MAX_REQUEST_RETRIES} in ${wait}ms`);
+                await sleep(wait);
+                continue;
+            }
+            return response;
+        } catch (error) {
+            lastError = error;
+            if (attempt < MAX_REQUEST_RETRIES) {
+                const wait = retryDelayMs(attempt);
+                log.warning(`${label} failed (${error.message}); retry ${attempt}/${MAX_REQUEST_RETRIES} in ${wait}ms`);
+                await sleep(wait);
+            }
+        }
+    }
+    if (lastError) throw lastError;
+    return null;
+}
+
+async function fetchListingPage(url) {
+    const response = await requestWithRetry(url, {
+        headers: {
+            'Referer': 'https://www.google.com/',
+        },
+        timeout: 20000,
+    }, `Listing ${url}`);
+
+    if (!response || !response.ok) {
+        throw new Error(`Request failed (${response?.status ?? 'no response'}) for ${url}`);
     }
 
-    return String(response.body || '');
+    return response.text();
 }
 
 async function fetchDetailPageHtml(url) {
     if (detailFetchBlocked) return null;
 
-    const proxyUrl = proxyConfig ? await proxyConfig.newUrl() : undefined;
     try {
-        const response = await gotScraping.get(url, {
-            proxyUrl,
+        const response = await httpClient.fetch(url, {
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0',
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-                'Accept-Language': 'en-US,en;q=0.9',
                 'Referer': 'https://www.flexjobs.com/remote-jobs',
-                'Upgrade-Insecure-Requests': '1',
             },
-            timeout: { request: 45000 },
-            throwHttpErrors: false,
+            timeout: 15000,
         });
 
-        if (response.statusCode === 401 || response.statusCode === 403) {
-            if (!proxyConfig) detailFetchBlocked = true;
+        if (response.status === 401 || response.status === 403) {
+            detailFetchBlocked = true;
             return null;
         }
-        if (response.statusCode >= 400) return null;
+        if (response.status >= 400) return null;
 
-        const html = String(response.body || '');
+        const html = await response.text();
         if (!html) return null;
         return html;
     } catch {
@@ -903,6 +937,7 @@ async function fetchDetailPageHtml(url) {
 
 async function enrichJobDescription(job) {
     if (!job?.url) return job;
+    if (Date.now() >= detailEnrichDeadline) return job;
     const currentDescription = normalizeString(job.description_text);
     if (currentDescription && !isLikelyTruncatedDescription(currentDescription)) {
         return job;
@@ -926,9 +961,9 @@ async function enrichJobDescription(job) {
 
 log.info(`Starting API-first FlexJobs extraction. Target: ${results_wanted} results`);
 
-knownBuildId = await discoverBuildId();
+knownBuildId = await readCachedBuildId();
 if (knownBuildId) {
-    log.info(`Discovered Next.js buildId: ${knownBuildId}`);
+    log.info(`Using cached Next.js buildId: ${knownBuildId}`);
 }
 
 while (queue.length && savedCount < results_wanted && pagesVisited < (maxPagesPerList * startUrls.length)) {
@@ -938,31 +973,42 @@ while (queue.length && savedCount < results_wanted && pagesVisited < (maxPagesPe
     log.info(`Fetching listing page ${pagesVisited}: ${currentUrl}`);
 
     let html = '';
-    try {
-        html = await fetchListingPage(currentUrl);
-    } catch (error) {
-        if (!knownBuildId) {
-            log.warning(`Skipping page due to fetch error: ${error.message}`);
-            continue;
-        }
-        log.warning(`Listing HTML fetch failed (${error.message}). Continuing with _next/data fallback.`);
-    }
-
-    const $ = cheerio.load(html);
-    const payloads = extractEmbeddedJsonPayloads($, html);
-
-    const embeddedBuildId = payloads.find((payload) => typeof payload?.buildId === 'string')?.buildId || null;
-    if (embeddedBuildId) knownBuildId = embeddedBuildId;
+    const payloads = [];
 
     if (knownBuildId) {
         const nextDataApiPayload = await fetchNextDataApiPayload(currentUrl, knownBuildId);
-        if (nextDataApiPayload) {
-            payloads.unshift(nextDataApiPayload);
-            if (typeof nextDataApiPayload?.buildId === 'string') {
-                knownBuildId = nextDataApiPayload.buildId;
-            }
+        if (nextDataApiPayload) payloads.push(nextDataApiPayload);
+    }
+
+    if (payloads.length === 0) {
+        try {
+            html = await fetchListingPage(currentUrl);
+        } catch (error) {
+            failedPageFetches++;
+            log.warning(`Listing fetch failed (${error.message}).`);
         }
     }
+
+    const $ = cheerio.load(html);
+
+    if (html) {
+        payloads.push(...extractEmbeddedJsonPayloads($, html));
+
+        const embeddedBuildId = extractBuildIdFromText(html);
+        if (embeddedBuildId) {
+            await cacheBuildId(embeddedBuildId);
+            if (payloads.length === 0) {
+                const nextDataApiPayload = await fetchNextDataApiPayload(currentUrl, embeddedBuildId);
+                if (nextDataApiPayload) payloads.push(nextDataApiPayload);
+            }
+        }
+
+        if (!embeddedBuildId && payloads.length === 0) {
+            log.warning(`Listing page ${pagesVisited} returned no Next.js data, likely a block page. Enable proxyConfiguration.useApifyProxy for cloud runs.`);
+        }
+    }
+
+    if (payloads.length) payloadPages++;
 
     const jobsFromJson = [];
     const pageJobKeys = new Set();
@@ -1016,7 +1062,7 @@ while (queue.length && savedCount < results_wanted && pagesVisited < (maxPagesPe
     }
 
     const nextUrls = discoverNextPageUrls($, payloads, currentUrl);
-    const numericNext = discoverNumericNextPageUrl(currentUrl, maxPagesPerList);
+    const numericNext = toPush.length > 0 ? discoverNumericNextPageUrl(currentUrl, maxPagesPerList) : null;
     if (numericNext) nextUrls.push(numericNext);
     let queuedFromDiscovery = 0;
     for (const nextUrl of nextUrls) {
@@ -1030,10 +1076,22 @@ while (queue.length && savedCount < results_wanted && pagesVisited < (maxPagesPe
     }
 }
 
+if (savedCount === 0) {
+    if (failedPageFetches > 0) {
+        throw new Error(`No jobs collected: ${failedPageFetches} listing fetch(es) failed after ${MAX_REQUEST_RETRIES} attempts. The site likely blocked the requests or the listing contract changed.`);
+    }
+    if (payloadPages === 0) {
+        throw new Error('No jobs collected: listing pages returned no Next.js data, likely a block page. Enable proxyConfiguration.useApifyProxy.');
+    }
+    log.warning('No matching jobs found on the supplied listings. The pages were reachable but contained no public job results.');
+}
+
 log.info(`Extraction complete. Saved: ${savedCount}`);
 log.info(`Duplicates skipped: ${duplicateCount}`);
 log.info(`Null fields cleaned: ${nullCleanedCount}`);
 log.info(`Pages visited: ${pagesVisited}`);
+log.info(`Pages with Next.js data: ${payloadPages}`);
+log.info(`Failed listing fetches: ${failedPageFetches}`);
 log.info(`Detail pages fetched for descriptions: ${detailDescriptionFetches}`);
 log.info(`Descriptions enriched from detail pages: ${detailDescriptionEnriched}`);
 

@@ -8,6 +8,10 @@
       "title": "Start URLs",
       "type": "array",
       "description": "Listing URLs to start from.",
+      "default": [
+        "https://www.flexjobs.com/remote-jobs",
+        "https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now"
+      ],
       "prefill": [
         "https://www.flexjobs.com/remote-jobs",
         "https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now"
@@ -20,8 +24,7 @@
       "description": "Maximum number of jobs to collect.",
       "minimum": 1,
       "editor": "number",
-      "default": 20,
-      "prefill": 20
+      "default": 20
     },
     "maxPagesPerList": {
       "title": "Maximum Pages per Category",
@@ -29,16 +32,15 @@
       "description": "Maximum number of pages to visit per start URL.",
       "minimum": 1,
       "editor": "number",
-      "default": 25,
-      "prefill": 25
+      "default": 25
     },
     "proxyConfiguration": {
       "title": "Proxy Configuration",
       "type": "object",
-      "description": "Proxy settings for improved reliability.",
+      "description": "Proxy settings for improved reliability. FlexJobs blocks some cloud IPs, so Apify Proxy is enabled by default.",
       "editor": "proxy",
       "default": {
-        "useApifyProxy": false
+        "useApifyProxy": true
       }
     }
   },

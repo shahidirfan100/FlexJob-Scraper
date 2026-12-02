@@ -80,7 +80,7 @@ You can configure the actor in the Apify Console input form or send the same JSO
 | `startUrls` | Array of strings | No | `https://www.flexjobs.com/remote-jobs` and `https://www.flexjobs.com/remote-jobs/legitimate-work-from-home-jobs-hiring-now` | FlexJobs listing URLs to use as starting points. Multiple URLs can be supplied in one run. |
 | `results_wanted` | Integer | No | `20` | Maximum number of job records to save. Minimum accepted value is `1`. |
 | `maxPagesPerList` | Integer | No | `25` | Maximum number of pages to visit for each starting URL. Minimum accepted value is `1`. |
-| `proxyConfiguration` | Object | No | `{ "useApifyProxy": false }` | Optional Apify proxy settings for request routing and reliability. |
+| `proxyConfiguration` | Object | No | `{ "useApifyProxy": true }` | Apify proxy settings for request routing. Enabled by default because FlexJobs blocks some cloud IPs. |
 
 Start URLs should be public FlexJobs listing pages, such as `/remote-jobs` or a category beneath `/remote-jobs/`. The actor may discover additional FlexJobs listing and pagination URLs from those pages, subject to the page limit and result limit.
 
@@ -90,7 +90,7 @@ Start URLs should be public FlexJobs listing pages, such as `/remote-jobs` or a 
 2. Add one or more public FlexJobs listing URLs to `startUrls`.
 3. Set `results_wanted` for the desired dataset size.
 4. Adjust `maxPagesPerList` if the starting pages contain more results than one page.
-5. Enable an Apify proxy configuration when your run needs proxy routing.
+5. Keep `proxyConfiguration` enabled on cloud runs. FlexJobs returns a block page to some cloud IPs without a proxy.
 6. Start the run and review the dataset preview.
 7. Download the results or connect the dataset to your job research, reporting, or automation workflow.
 
@@ -176,6 +176,8 @@ The following is a representative single dataset item. Fields that are unavailab
 - **Page and result limits apply** - The actor stops when it reaches `results_wanted`, the calculated page limit, or the available listing queue. A large limit does not guarantee that many records if the supplied pages contain fewer accepted jobs.
 - **Only valid public job URLs are saved** - Records without a usable `/publicjobs/` URL are discarded. A limited fallback record may contain only the source, title, URL, and collection timestamp when richer listing data is unavailable.
 - **Source pages can change** - FlexJobs may change listing content, availability, or page structure. Review a small run first and report recurring extraction problems through the actor's Issues tab.
+- **Transient blocking is retried** - FlexJobs sits behind a bot filter that can return intermittent `403` responses. Listing and API requests retry up to three times with backoff. A run fails instead of succeeding empty when every attempt was blocked and no jobs could be collected.
+- **The build ID is cached between runs** - The actor stores the current FlexJobs Next.js build ID in a named key-value store, so later runs skip the HTML page that can be rate-limited. A cold cache needs one reachable listing page to learn the build ID.
 
 ## Tips for best results
 
