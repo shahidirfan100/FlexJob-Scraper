@@ -27,7 +27,10 @@ const httpClient = new Impit({
     timeout: 20000,
 });
 
-const kvStore = await Actor.openKeyValueStore('flexjobs-scraper-cache');
+const kvStore = await Actor.openKeyValueStore('flexjobs-scraper-cache').catch(() => {
+    log.debug('The optional FlexJobs build cache is unavailable for this run.');
+    return null;
+});
 const BUILD_ID_KEY = 'nextBuildId';
 const MAX_REQUEST_RETRIES = 3;
 const DETAIL_ENRICH_BUDGET_MS = 60000;
@@ -714,30 +717,29 @@ async function fetchNextDataApiPayload(pageUrl, buildId) {
     const apiUrl = buildNextDataApiUrl(pageUrl, buildId);
     if (!apiUrl) return null;
 
-    let response;
     try {
-        response = await requestWithRetry(apiUrl, {
+        const response = await requestWithRetry(apiUrl, {
             headers: {
                 'Referer': pageUrl,
                 'x-nextjs-data': '1',
             },
             timeout: 20000,
         }, `_next/data ${pageUrl}`);
+        if (!response || !response.ok) return null;
+
+        const payload = safeJsonParse(await response.text());
+        if (payload && typeof payload.buildId === 'string') {
+            await cacheBuildId(payload.buildId);
+        }
+        return payload;
     } catch (error) {
         log.debug(`Failed _next/data fetch for ${pageUrl}: ${error.message}`);
         return null;
     }
-
-    if (!response || response.status >= 400) return null;
-
-    const payload = safeJsonParse(await response.text());
-    if (payload && typeof payload.buildId === 'string') {
-        await cacheBuildId(payload.buildId);
-    }
-    return payload;
 }
 
 async function readCachedBuildId() {
+    if (!kvStore) return null;
     try {
         const cached = await kvStore.getValue(BUILD_ID_KEY);
         return typeof cached === 'string' && cached ? cached : null;
@@ -749,6 +751,7 @@ async function readCachedBuildId() {
 async function cacheBuildId(buildId) {
     if (!buildId || buildId === knownBuildId) return;
     knownBuildId = buildId;
+    if (!kvStore) return;
     try {
         await kvStore.setValue(BUILD_ID_KEY, buildId);
     } catch {
